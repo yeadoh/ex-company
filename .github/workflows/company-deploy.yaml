@@ -45,7 +45,7 @@ jobs:
         run: |
           aws ssm send-command \
             --document-name "AWS-RunShellScript" \
-            --targets "Key=tag:Namespace,Values=st2-asg" \
+            --targets "Key=tag:Namespace,Values=st2-company" \
             --parameters 'commands=[
                 "set -e",
                 "sudo mkdir -p /home/ec2-user/nginx/html",
