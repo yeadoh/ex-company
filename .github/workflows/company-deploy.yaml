@@ -1,0 +1,79 @@
+name: ASG-EC2에 배포하는 CI/CD 파이프라인
+on:
+  push:
+    branches: ["main"]
+
+jobs:
+  build-and-deploy:
+    name: 빌드 및 배포
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. 깃허브 러너 호출
+        uses: actions/checkout@v4
+
+      - name: 2. 자격 증명 설정
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: 3. html 정적 파일 S3에 업로드 (config 제외)
+        run: |
+          aws s3 sync ./01-index-company-메인-회사소개/html/ s3://${{ secrets.S3_BUCKET_NAME }}/html/ --delete
+
+      - name: 4. ECR 로그인
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: 5. 2개의 도커 이미지 빌드 및 ECR 푸시 (특정 폴더 기준 빌드)
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          # 5-1. Nginx 빌드 (default.conf가 이미지에 포함됨)
+          docker build -f ./01-index-company-메인-회사소개/Dockerfile/01-nginx-index-company.Dockerfile -t $ECR_REGISTRY/$ECR_REPOSITORY:nginx-$IMAGE_TAG ./01-index-company-메인-회사소개
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:nginx-$IMAGE_TAG
+
+          # 5-2. FastAPI 빌드
+          docker build -f ./02-board-guest-게시판-방명록/Dockerfile/02-fastapi-board-guest.Dockerfile -t $ECR_REGISTRY/$ECR_REPOSITORY:fastapi-$IMAGE_TAG ./02-board-guest-게시판-방명록
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:fastapi-$IMAGE_TAG
+      
+      - name: 6. SSM을 이용한 EC2 통합 배포
+        run: |
+          aws ssm send-command \
+            --document-name "AWS-RunShellScript" \
+            --targets "Key=tag:Namespace,Values=st2-asg" \
+            --parameters 'commands=[
+                "set -e",
+                "sudo mkdir -p /home/ec2-user/nginx/html",
+                "sudo rm -rf /home/ec2-user/nginx/html/*",
+                
+                "# 1. S3에서 HTML 파일만 동기화",
+                "sudo aws s3 cp s3://${{ secrets.S3_BUCKET_NAME }}/html/ /home/ec2-user/nginx/html/ --recursive",
+                "sudo chown -R ec2-user:ec2-user /home/ec2-user/nginx",
+                
+                "# 2. ECR 로그인 및 이미지 Pull",
+                "aws ecr get-login-password --region ${{ secrets.AWS_REGION }} | sudo docker login --username AWS --password-stdin ${{ steps.login-ecr.outputs.registry }}",
+                "sudo docker pull ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:nginx-${{ github.sha }}",
+                "sudo docker pull ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:fastapi-${{ github.sha }}",
+                
+                "# 3. Nginx 컨테이너 실행 (config 마운트 제거, html 마운트만 유지)",
+                "sudo docker stop nginx-container || true",
+                "sudo docker rm nginx-container || true",
+                "sudo docker run -d --name nginx-container -p 80:80 \
+                  --add-host host.docker.internal:host-gateway \
+                  -v /home/ec2-user/nginx/html:/usr/share/nginx/html \
+                  ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:nginx-${{ github.sha }}",
+                
+                "# 4. FastAPI 컨테이너 실행",
+                "sudo docker stop fastapi-container || true",
+                "sudo docker rm fastapi-container || true",
+                "sudo docker run -d --name fastapi-container -p 8000:8000 \
+                  ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:fastapi-${{ github.sha }}",
+                
+                "sudo docker image prune -f"
+            ]' \
+            --region ${{ secrets.AWS_REGION }}
